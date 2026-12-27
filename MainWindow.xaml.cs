@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using Drawing = System.Drawing;
 using Forms = System.Windows.Forms;
@@ -18,6 +19,10 @@ public partial class MainWindow : Window
     private const double BaseWidth = 240;
     private const double BaseHeight = 270;
     private const double CloseDistance = 120;
+    private const int GwlExstyle = -20;
+    private const int WmNcHitTest = 0x0084;
+    private const int HtTransparent = -1;
+    private const long WsExTransparent = 0x00000020L;
 
     private readonly SettingsService _settingsService = new();
     private readonly AssetCatalog _assets = new();
@@ -59,6 +64,7 @@ public partial class MainWindow : Window
     public MainWindow(string[] args)
     {
         InitializeComponent();
+        SourceInitialized += MainWindow_SourceInitialized;
 
         _timeOverride = CommandLineTime.Parse(args);
         _settings = _settingsService.Load();
@@ -77,7 +83,7 @@ public partial class MainWindow : Window
         ApplyScale(_settings.Scale, save: false);
         PlaceInitialWindow();
         CreateTrayIcon();
-        ScheduleNextRandomAction(DateTime.Now);
+        ApplyQuietMode(_settings.QuietMode, save: false);
 
         if (!_settings.QuietMode)
         {
@@ -85,6 +91,16 @@ public partial class MainWindow : Window
         }
 
         _timer.Start();
+    }
+
+    private void MainWindow_SourceInitialized(object? sender, EventArgs e)
+    {
+        if (PresentationSource.FromVisual(this) is HwndSource source)
+        {
+            source.AddHook(WindowMessageHook);
+        }
+
+        ApplyNativeHitTestStyle(_settings.QuietMode);
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)
@@ -482,10 +498,7 @@ public partial class MainWindow : Window
         };
         _quietModeItem.Click += (_, _) =>
         {
-            _settings.QuietMode = _quietModeItem.Checked;
-            _forcedPose = null;
-            ScheduleNextRandomAction(DateTime.Now);
-            _settingsService.Save(_settings);
+            ApplyQuietMode(_quietModeItem.Checked, save: true);
         };
         _startupItem.Click += (_, _) =>
         {
@@ -565,6 +578,55 @@ public partial class MainWindow : Window
         }
     }
 
+    private void ApplyQuietMode(bool enabled, bool save)
+    {
+        _settings.QuietMode = enabled;
+        IsHitTestVisible = !enabled;
+        ApplyNativeHitTestStyle(enabled);
+        _forcedPose = null;
+        ScheduleNextRandomAction(DateTime.Now);
+
+        if (save)
+        {
+            _settingsService.Save(_settings);
+        }
+    }
+
+    private void ApplyNativeHitTestStyle(bool clickThrough)
+    {
+        var handle = new WindowInteropHelper(this).Handle;
+        if (handle == IntPtr.Zero)
+        {
+            return;
+        }
+
+        var currentStyle = GetWindowLongPtr(handle, GwlExstyle).ToInt64();
+        var nextStyle = clickThrough
+            ? currentStyle | WsExTransparent
+            : currentStyle & ~WsExTransparent;
+
+        if (nextStyle != currentStyle)
+        {
+            SetWindowLongPtr(handle, GwlExstyle, new IntPtr(nextStyle));
+        }
+    }
+
+    private IntPtr WindowMessageHook(
+        IntPtr hwnd,
+        int message,
+        IntPtr wParam,
+        IntPtr lParam,
+        ref bool handled)
+    {
+        if (_settings.QuietMode && message == WmNcHitTest)
+        {
+            handled = true;
+            return new IntPtr(HtTransparent);
+        }
+
+        return IntPtr.Zero;
+    }
+
     private void ToggleVisibility()
     {
         if (IsVisible)
@@ -641,6 +703,12 @@ public partial class MainWindow : Window
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out PointStruct lpPoint);
+
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PointStruct
